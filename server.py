@@ -3,18 +3,7 @@ import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
-
-
-def search(path, query):
-    with path.open(encoding="utf-8") as source:
-        records = [json.loads(line) for line in source]
-    matches = []
-    for record in records:
-        if query.lower() in record["title"].lower():
-            matches.append(record)
-    matches.sort(key=lambda record: (-record["score"], record["id"]))
-    return {"total": len(matches), "items": matches[:10]}
-
+from heapq import nsmallest
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
@@ -40,11 +29,45 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(400, {"error": "expected one q, 1..64 characters"})
             return
         try:
-            result = search(self.server.data_path, queries[0])
+            result = self.server.catalog.search(queries[0])
         except (OSError, ValueError, KeyError, TypeError):
             self.reply(500, {"error": "cannot read catalog"})
             return
         self.reply(200, result)
+
+
+class Catalog:
+    def __init__(self, path):
+        self.path = path
+        self.records = []
+        self.lock = Lock()
+        self.stats = None
+        self.update()
+
+    def load(self, path):
+        with path.open(encoding="utf-8") as source:
+            records = [json.loads(line) for line in source]
+        return [(record, record['title'].lower()) for record in records]
+
+    def update(self):
+        stat = self.path.stat()
+        stats = (stat.st_mtime_ns, stat.st_size)
+        if stats != self.stats:
+            records = self.load(self.path)
+            self.records = records
+            self.stats = stats
+
+    def search(self, query):
+        self.update()
+        query = query.lower()
+        matches = []
+        for record, title in self.records:
+            if query in title:
+                matches.append(record)
+        return {
+            "total": len(matches),
+            "items": nsmallest(10, matches, key=lambda score: (-score["score"], score["id"]))
+        }
 
 
 def main():
@@ -56,12 +79,12 @@ def main():
     if not args.data.is_file():
         parser.error(f"catalog does not exist: {args.data}")
     with HTTPServer((args.host, args.port), Handler) as server:
-        server.data_path = args.data
+        server.catalog = Catalog(args.data)
         print(f"listening on http://{args.host}:{server.server_port}", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
-            pass
+            raise KeyboardInterrupt("мяу")
 
 
 if __name__ == "__main__":
